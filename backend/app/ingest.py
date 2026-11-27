@@ -3,7 +3,6 @@ import io
 import logging
 import re
 
-import numpy as np
 from pypdf import PdfReader
 
 from . import llm
@@ -12,6 +11,11 @@ from .db import get_conn
 
 log = logging.getLogger(__name__)
 MIN_CHUNK_CHARS = 20
+
+
+def _vec_to_pg(vec: list[float]) -> str:
+    """Format a float list as a pgvector literal, e.g. '[0.1,0.2,...]'."""
+    return "[" + ",".join(str(v) for v in vec) + "]"
 
 
 def extract_pages(data: bytes) -> list[tuple[int, str]]:
@@ -76,7 +80,7 @@ def process_document(doc_id: str, data: bytes) -> None:
 
         vectors = llm.embed_texts([p[2] for p in pieces])
         rows = [
-            (doc_id, page, idx, text, np.array(vec, dtype=np.float32))
+            (doc_id, page, idx, text, _vec_to_pg(vec))
             for (page, idx, text), vec in zip(pieces, vectors)
         ]
         with get_conn() as conn:

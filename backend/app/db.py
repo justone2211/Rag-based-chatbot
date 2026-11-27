@@ -3,7 +3,6 @@ import logging
 from pathlib import Path
 
 import psycopg
-from pgvector.psycopg import register_vector
 from psycopg.rows import dict_row
 from psycopg_pool import ConnectionPool
 
@@ -49,10 +48,6 @@ def init_schema() -> None:
     log.info("Database schema is ready")
 
 
-def _configure(conn: psycopg.Connection) -> None:
-    register_vector(conn)
-
-
 def open_pool() -> None:
     global _pool
     init_schema()
@@ -61,7 +56,6 @@ def open_pool() -> None:
         min_size=1,
         max_size=8,
         open=False,
-        configure=_configure,
         # prepare_threshold=None -> works behind Supabase's pgbouncer poolers too
         kwargs={"autocommit": True, "prepare_threshold": None, "row_factory": dict_row},
     )

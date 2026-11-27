@@ -1,72 +1,88 @@
 from types import SimpleNamespace
+from unittest.mock import MagicMock
 
 import pytest
 
 from app import llm
 
 
-class FakeModels:
-    def __init__(self):
-        self.embedding_calls = []
-        self.generation_call = None
-
-    def embed_content(self, **kwargs):
-        self.embedding_calls.append(kwargs)
-        return SimpleNamespace(
-            embeddings=[
-                SimpleNamespace(values=[3.0] + [0.0] * (llm.EMBEDDING_DIMENSIONS - 1))
-                for _ in kwargs["contents"]
-            ]
-        )
-
-    def generate_content(self, **kwargs):
-        self.generation_call = kwargs
-        return SimpleNamespace(text="  Gemini response  ")
+def _make_embed_response(count, dimensions=llm.EMBEDDING_DIMENSIONS):
+    """Create a fake Gemini batchEmbedContents JSON response."""
+    return {
+        "embeddings": [
+            {"values": [3.0] + [0.0] * (dimensions - 1)}
+            for _ in range(count)
+        ]
+    }
 
 
-def _patch_gemini(monkeypatch, models):
+def _make_generate_response(text="  Gemini response  "):
+    return {"candidates": [{"content": {"parts": [{"text": text}]}}]}
+
+
+def _fake_client(post_side_effect):
+    client = MagicMock()
+    client.post = post_side_effect
+    return client
+
+
+def _patch_gemini(monkeypatch, post_fn):
     monkeypatch.setattr(
         llm,
         "get_settings",
         lambda: SimpleNamespace(
+            gemini_api_key="test-key",
             gemini_embedding_model="test-embedding-model",
             gemini_chat_model="test-chat-model",
         ),
     )
-    monkeypatch.setattr(llm, "_gemini_client", lambda: SimpleNamespace(models=models))
+    monkeypatch.setattr(llm, "_http_client", lambda: _fake_client(post_fn))
 
 
 def test_embeddings_use_matching_retrieval_task_and_normalize(monkeypatch):
-    models = FakeModels()
-    _patch_gemini(monkeypatch, models)
+    calls = []
+
+    def fake_post(url, **kwargs):
+        calls.append({"url": url, "json": kwargs.get("json")})
+        count = len(kwargs["json"]["requests"])
+        resp = MagicMock()
+        resp.json.return_value = _make_embed_response(count)
+        return resp
+
+    _patch_gemini(monkeypatch, fake_post)
 
     document_vector = llm.embed_texts(["document text"])[0]
     query_vector = llm.embed_query("search text")
 
-    assert models.embedding_calls[0]["config"].task_type == "RETRIEVAL_DOCUMENT"
-    assert models.embedding_calls[1]["config"].task_type == "RETRIEVAL_QUERY"
-    assert models.embedding_calls[0]["config"].output_dimensionality == 768
+    assert calls[0]["json"]["requests"][0]["taskType"] == "RETRIEVAL_DOCUMENT"
+    assert calls[1]["json"]["requests"][0]["taskType"] == "RETRIEVAL_QUERY"
+    assert calls[0]["json"]["requests"][0]["outputDimensionality"] == 768
     assert len(document_vector) == len(query_vector) == 768
     assert document_vector[0] == query_vector[0] == 1.0
 
 
 def test_embeddings_reject_unexpected_dimension(monkeypatch):
-    models = FakeModels()
+    def fake_post(url, **kwargs):
+        resp = MagicMock()
+        resp.json.return_value = {"embeddings": [{"values": [1.0, 0.0]}]}
+        return resp
 
-    def wrong_dimension(**kwargs):
-        assert kwargs["contents"] == ["document text"]
-        return SimpleNamespace(embeddings=[SimpleNamespace(values=[1.0, 0.0])])
-
-    models.embed_content = wrong_dimension
-    _patch_gemini(monkeypatch, models)
+    _patch_gemini(monkeypatch, fake_post)
 
     with pytest.raises(ValueError, match="Expected 768-dimensional embeddings"):
         llm.embed_texts(["document text"])
 
 
 def test_generation_maps_assistant_history_to_gemini_model_role(monkeypatch):
-    models = FakeModels()
-    _patch_gemini(monkeypatch, models)
+    captured = {}
+
+    def fake_post(url, **kwargs):
+        captured.update(kwargs.get("json", {}))
+        resp = MagicMock()
+        resp.json.return_value = _make_generate_response()
+        return resp
+
+    _patch_gemini(monkeypatch, fake_post)
 
     answer = llm._generate(
         "System instruction",
@@ -75,5 +91,5 @@ def test_generation_maps_assistant_history_to_gemini_model_role(monkeypatch):
     )
 
     assert answer == "Gemini response"
-    assert [item["role"] for item in models.generation_call["contents"]] == ["user", "model"]
-    assert models.generation_call["config"].system_instruction == "System instruction"
+    assert [item["role"] for item in captured["contents"]] == ["user", "model"]
+    assert captured["systemInstruction"]["parts"][0]["text"] == "System instruction"
